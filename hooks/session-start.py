@@ -4,6 +4,8 @@ SessionStart hook - injects knowledge base context into every conversation.
 This is the "context injection" layer. When Claude Code starts a session,
 this hook reads the knowledge base index and recent daily log, then injects
 them as additional context so Claude always "remembers" what it has learned.
+The index part is a short list (K1639, WI-cr-872002): the newest articles, the
+most repeated traps and where to search the rest - see compact_index().
 
 It runs as TWO hooks, one per part, because Claude Code caps each hook's
 additionalContext at 10,000 characters and replaces anything longer with a
@@ -22,6 +24,7 @@ additionalContext at 10,000 characters and replaces anything longer with a
 """
 
 import json
+import re
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -39,14 +42,22 @@ INDEX_FILE = KNOWLEDGE_DIR / "index.md"
 MAX_CONTEXT_CHARS = 9_800
 MAX_LOG_LINES = 30
 
-# WI-bugfix-1e55f0 (knowledge-plane audit 2026-09-07, F6): the old code injected
-# the FULL index (109KB) then blind tail-truncated the whole context to 20KB —
-# silently dropping ~80% of the index AND the entire Recent Daily Log section
-# (it was last). Now the log is guaranteed, and the index is compacted to fit
-# the remaining budget: newest FULL_ROWS rows kept whole (recency carries the
-# most value), the rest as title-only lines, with an honest "N of M shown"
-# footer so the model knows to Read knowledge/index.md for the remainder.
-FULL_ROWS = 25
+# K1639 (WI-cr-872002, owner 2026-12-14): the index part is re-read on every call of
+# every session, so it is kept short: the NEWEST_ARTICLES newest distinct articles, then
+# up to TRAP_COUNT "repeated traps" (articles tagged gotcha with the most index rows in
+# the last TRAP_WINDOW_DAYS: each row is a new case), then where to search the rest.
+# Before: 25 full rows + ~38 bare titles, ~9,900 chars. The pick is computed from the
+# index and the article tags at each start, so nobody keeps it by hand.
+# History: WI-bugfix-1e55f0 replaced a blind tail-cut of the whole context with this
+# explicit compaction and an honest "of M" footer.
+NEWEST_ARTICLES = 8
+TRAP_COUNT = 3
+TRAP_WINDOW_DAYS = 30
+TRAP_MIN_ROWS = 2  # one row is a single case, not a repeat
+SUMMARY_CHARS = 160
+TAG_READ_BYTES = 1500  # the front matter sits at the top of each article
+_TAGS_RE = re.compile(r"^tags:\s*\[(.*?)\]", re.MULTILINE)
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
 def get_recent_log() -> str:
@@ -65,52 +76,77 @@ def get_recent_log() -> str:
     return "(no recent daily log)"
 
 
-def compact_index(index_text: str, budget: int) -> str:
-    """Fit the index into `budget` chars without silent loss.
+def _cut(text: str, limit: int = SUMMARY_CHARS) -> str:
+    return text if len(text) <= limit else text[: limit - 1].rstrip() + "…"
 
-    Newest FULL_ROWS table rows are kept whole; the rest become title-only
-    lines ("- [[name]] (updated)") until the budget runs out; a footer states
-    exactly how many of how many entries are shown and where the full index
-    lives. The table is newest-first, so 'first rows' == most recent articles.
+
+def _is_trap(name: str) -> bool:
+    """Is concepts/<name>.md tagged gotcha? A missing or unreadable file is no trap:
+    a session-start hook must never fail on one bad article."""
+    try:
+        with open(KNOWLEDGE_DIR / f"{name}.md", "rb") as fh:
+            head = fh.read(TAG_READ_BYTES).decode("utf-8", "replace")
+    except OSError:
+        return False
+    # Only the front matter counts: a body line "tags: [...]" must not make a trap.
+    parts = head.split("---", 2)
+    if not head.startswith("---") or len(parts) < 3:
+        return False
+    m = _TAGS_RE.search(parts[1])
+    return bool(m) and "gotcha" in (t.strip().strip("\"'") for t in m.group(1).split(","))
+
+
+def compact_index(index_text: str, budget: int) -> str:
+    """The short knowledge list (K1639): newest articles, repeated traps, search route.
+
+    The table is newest-first and holds one row per compile, so an article updated
+    with a new case has several rows. Repeat rows collapse to the article's newest
+    row. Traps: gotcha-tagged articles outside the newest part, ranked by their rows
+    dated within TRAP_WINDOW_DAYS (the last date in a row), at least TRAP_MIN_ROWS;
+    a tie goes to the newest. The footer says how many of how many are shown and
+    where to search the rest, so nothing is dropped silently (WI-bugfix-1e55f0).
     """
     rows = [ln for ln in index_text.splitlines() if ln.startswith("| [[")]
-    total = len(rows)
     if not rows:
         return index_text[:budget]
 
-    out: list[str] = ["| Article | Summary | Updated |", "|---|---|---|"]
-    used = sum(len(l) + 1 for l in out)
-    shown_full = 0
-    shown_title = 0
+    cutoff = (datetime.now().astimezone().date() - timedelta(days=TRAP_WINDOW_DAYS)).isoformat()
+    first: dict[str, tuple[int, str, str]] = {}  # name -> (position, summary, date)
+    recent_rows: dict[str, int] = {}
+    for pos, row in enumerate(rows):
+        cells = [c.strip() for c in row.strip().strip("|").split("|")]
+        # cells: [ [[link]], summary..., compiled-from, updated ]. A "|" inside the
+        # summary splits it into more cells, so the summary is everything between the
+        # first cell and the last two (code review round 1).
+        name = cells[0].strip("[]")
+        dates = _DATE_RE.findall(cells[-1]) if len(cells) > 3 else []
+        date = dates[-1] if dates else ""
+        if name not in first:
+            summary = "|".join(cells[1:-2]) if len(cells) > 3 else (cells[1] if len(cells) > 1 else "")
+            first[name] = (pos, summary.strip(), date)
+        if date >= cutoff:
+            recent_rows[name] = recent_rows.get(name, 0) + 1
 
-    footer_reserve = 220  # keep room for the footer line no matter what
-
-    for i, row in enumerate(rows):
-        cells = [c.strip() for c in row.strip("|").split("|")]
-        # cells: [ [[link]], summary, compiled-from, updated ]
-        link = cells[0] if cells else row
-        summary = cells[1] if len(cells) > 1 else ""
-        updated = cells[-1] if len(cells) > 3 else ""
-        if i < FULL_ROWS:
-            line = f"| {link} | {summary} | {updated} |"
-        else:
-            line = f"- {link} ({updated})"
-        if used + len(line) + 1 > budget - footer_reserve:
+    newest = sorted(first, key=lambda n: first[n][0])[:NEWEST_ARTICLES]
+    candidates = [n for n, c in recent_rows.items() if c >= TRAP_MIN_ROWS and n not in newest]
+    # Most rows first; on a tie the newest (lowest table position) wins.
+    candidates.sort(key=lambda n: (-recent_rows[n], first[n][0]))
+    traps: list[str] = []
+    for name in candidates:  # tags are read only until TRAP_COUNT traps are found
+        if len(traps) == TRAP_COUNT:
             break
-        out.append(line)
-        used += len(line) + 1
-        if i < FULL_ROWS:
-            shown_full += 1
-        else:
-            shown_title += 1
+        if _is_trap(name):
+            traps.append(name)
 
-    shown = shown_full + shown_title
-    out.append("")
-    out.append(
-        f"_(index compacted: {shown_full} recent entries in full + {shown_title} "
-        f"title-only, of {total} total. The full index is `knowledge/index.md` — "
-        f"Read it, or use `scripts/query.py`, when a topic isn't listed above.)_"
-    )
+    out = ["| Article | Summary | Updated |", "|---|---|---|"]
+    out += [f"| [[{n}]] | {_cut(first[n][1])} | {first[n][2]} |" for n in newest]
+    if traps:
+        out += ["", f"**Most repeated traps (last {TRAP_WINDOW_DAYS} days):**"]
+        out += [f"- [[{n}]] — {_cut(first[n][1])} ({recent_rows[n]} new cases in "
+                f"{TRAP_WINDOW_DAYS} days)" for n in traps]
+    out += ["", f"_({len(newest)} newest + {len(traps)} most repeated traps of {len(first)} articles. "
+                f"Search the rest: the `knowledge_search` tool (brainos-context), "
+                f"`scripts/query.py`, or Read `knowledge/index.md`.)_"]
     return "\n".join(out)
 
 
@@ -139,9 +175,8 @@ def build_context(part: str) -> str:
     index_budget = MAX_CONTEXT_CHARS - 40
 
     if INDEX_FILE.exists():
-        index_content = INDEX_FILE.read_text(encoding="utf-8")
-        if len(index_content) > index_budget:
-            index_content = compact_index(index_content, index_budget)
+        # Always the short list (K1639), not only when the index overruns the budget.
+        index_content = compact_index(INDEX_FILE.read_text(encoding="utf-8"), index_budget)
         index_part = f"## Knowledge Base Index\n\n{index_content}"
     else:
         index_part = "## Knowledge Base Index\n\n(empty - no articles compiled yet)"
