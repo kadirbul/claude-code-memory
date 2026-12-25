@@ -57,6 +57,8 @@ TRAP_MIN_ROWS = 2  # one row is a single case, not a repeat
 SUMMARY_CHARS = 160
 TAG_READ_BYTES = 1500  # the front matter sits at the top of each article
 _TAGS_RE = re.compile(r"^tags:\s*\[(.*?)\]", re.MULTILINE)
+# The block-list form: 'tags:' alone, then '- item' lines (WI-bugfix-692f06).
+_TAGS_BLOCK_RE = re.compile(r"^tags:[ \t]*\n((?:[ \t]*-[^\n]*\n?)+)", re.MULTILINE)
 _DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 
 
@@ -85,7 +87,7 @@ def _is_trap(name: str) -> bool:
     a session-start hook must never fail on one bad article."""
     try:
         with open(KNOWLEDGE_DIR / f"{name}.md", "rb") as fh:
-            head = fh.read(TAG_READ_BYTES).decode("utf-8", "replace")
+            head = fh.read(TAG_READ_BYTES).decode("utf-8", "replace").replace("\r\n", "\n")
     except OSError:
         return False
     # Only the front matter counts: a body line "tags: [...]" must not make a trap.
@@ -93,7 +95,12 @@ def _is_trap(name: str) -> bool:
     if not head.startswith("---") or len(parts) < 3:
         return False
     m = _TAGS_RE.search(parts[1])
-    return bool(m) and "gotcha" in (t.strip().strip("\"'") for t in m.group(1).split(","))
+    if m:
+        tags = m.group(1).split(",")
+    else:
+        b = _TAGS_BLOCK_RE.search(parts[1])
+        tags = [ln.strip()[1:] for ln in b.group(1).splitlines()] if b else []
+    return "gotcha" in (t.strip().strip("\"'") for t in tags)
 
 
 def compact_index(index_text: str, budget: int) -> str:
